@@ -1,6 +1,4 @@
 ﻿from pathlib import Path
-from typing import Any
-
 import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException
@@ -35,10 +33,19 @@ def load_artifact():
         )
     try:
         artifact = joblib.load(MODEL_PATH)
-        if "models" not in artifact:
+        required_fields = {"models", "default_model", "feature_cols"}
+        if not isinstance(artifact, dict) or not required_fields.issubset(artifact):
             raise HTTPException(
                 status_code=503,
-                detail="El archivo guardado es de una versión anterior. Vuelve a entrenar ambos modelos desde app.py.",
+                detail=(
+                    "El archivo guardado no contiene el modelo MLP en el formato "
+                    "esperado. Vuelve a entrenarlo desde app.py."
+                ),
+            )
+        if artifact["default_model"] not in artifact["models"]:
+            raise HTTPException(
+                status_code=503,
+                detail="El modelo predeterminado no está disponible. Vuelve a entrenar desde app.py.",
             )
         return artifact
     except HTTPException:
@@ -115,11 +122,18 @@ def predict(request: SymptomRequest):
     try:
         disease = str(model.predict(patient)[0])
         probabilities = model.predict_proba(patient)[0]
+        # Pipeline expone classes_ en versiones recientes de scikit-learn;
+        # el último paso funciona también en versiones que no lo expongan.
+        classes = getattr(model, "classes_", None)
+        if classes is None and hasattr(model, "steps"):
+            classes = model.steps[-1][1].classes_
+        if classes is None:
+            raise ValueError("El modelo no expone las clases de predicción.")
         confidence = float(probabilities.max())
         top_indexes = probabilities.argsort()[-3:][::-1]
         top_predictions = [
             {
-                "disease": str(model.classes_[index]),
+                "disease": str(classes[index]),
                 "confidence": float(probabilities[index]),
             }
             for index in top_indexes
