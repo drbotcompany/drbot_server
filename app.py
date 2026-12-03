@@ -167,13 +167,7 @@ if page == "Datos":
     st.dataframe(data.head(20), use_container_width=True)
 
 elif page == "Entrenamiento y evaluación":
-    test_pct = st.slider(
-        "Porcentaje reservado para test",
-        min_value=10,
-        max_value=30,
-        value=20,
-        step=5,
-    )
+    st.caption("Repartición fija: 80 % para entrenamiento y 20 % para test.")
     if st.button("Entrenar y evaluar", type="primary"):
         st.session_state.pop("model_metrics", None)
         progress = st.progress(0, text="Preparando los datos…")
@@ -191,7 +185,7 @@ elif page == "Entrenamiento y evaluación":
             X_train, X_test, y_train, y_test = train_test_split(
                 X,
                 y,
-                test_size=test_pct / 100,
+                test_size=0.2,
                 random_state=RANDOM_STATE,
                 stratify=y,
             )
