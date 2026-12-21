@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 MODEL_PATH = Path(__file__).with_name("drbot_modelos_enfermedad.joblib")
 
-app = FastAPI(title="DRBOT · Predicción por síntomas")
+app = FastAPI(title="DRBOT - Predicción por síntomas")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
