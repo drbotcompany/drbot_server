@@ -1,12 +1,23 @@
 ﻿from pathlib import Path
 import joblib
 import pandas as pd
+import sklearn.compose._column_transformer as _column_transformer
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 
-MODEL_PATH = Path(__file__).with_name("drbot_modelos_enfermedad.joblib")
+MODEL_PATH = Path(__file__).with_name("drbot_modelo_SVM.joblib")
+MODEL_NAME = "SVM"
+
+# scikit-learn 1.6 pickles may reference this private list subclass, removed
+# in 1.7. Reintroducing it lets pickle restore the list stored by the
+# ColumnTransformer; the actual fitted transformer and classifier stay intact.
+if not hasattr(_column_transformer, "_RemainderColsList"):
+    class _RemainderColsList(list):
+        pass
+
+    _column_transformer._RemainderColsList = _RemainderColsList
 
 app = FastAPI(title="DRBOT - Predicción por síntomas")
 app.add_middleware(
@@ -22,38 +33,62 @@ app.add_middleware(
 
 class SymptomRequest(BaseModel):
     symptoms: list[str]
-    model: str | None = None
 
 
 def load_artifact():
     if not MODEL_PATH.exists():
         raise HTTPException(
             status_code=503,
-            detail="No hay modelo entrenado. Entrena primero desde app.py.",
+            detail="No hay modelo entrenado. Entrena primero desde ModeloPredictivo.ipynb",
         )
     try:
         artifact = joblib.load(MODEL_PATH)
-        required_fields = {"models", "default_model", "feature_cols"}
-        if not isinstance(artifact, dict) or not required_fields.issubset(artifact):
+        # The current artifact is the fitted SVM pipeline itself. Older
+        # training code may instead save a dictionary containing the pipeline
+        # and its feature list.
+        if isinstance(artifact, dict):
+            feature_cols = artifact.get("feature_cols")
+            models = artifact.get("models")
+            if isinstance(models, dict):
+                svm = next(
+                    (value for name, value in models.items() if "svm" in str(name).casefold()),
+                    None,
+                )
+            else:
+                svm = artifact.get("model")
+        else:
+            svm = artifact
+            preprocessor = getattr(svm, "named_steps", {}).get("preprocessor")
+            feature_cols = getattr(preprocessor, "feature_names_in_", None)
+
+        if feature_cols is None:
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "El archivo guardado no contiene el modelo MLP en el formato "
-                    "esperado. Vuelve a entrenarlo desde app.py."
+                    "El archivo guardado no contiene las columnas de síntomas "
+                    "esperadas. Genera de nuevo el artefacto SVM desde el notebook."
                 ),
             )
-        if artifact["default_model"] not in artifact["models"]:
+        if svm is None:
             raise HTTPException(
                 status_code=503,
-                detail="El modelo predeterminado no está disponible. Vuelve a entrenar desde app.py.",
+                detail="El artefacto no contiene un modelo SVM. Vuelve a entrenar y guardar el SVM desde el notebook.",
             )
-        return artifact
+        return {
+            "svm": svm,
+            "feature_cols": list(feature_cols),
+            "target": artifact.get("target", "diseases") if isinstance(artifact, dict) else "diseases",
+        }
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(
             status_code=500,
-            detail=f"No se pudo cargar el modelo guardado: {exc}",
+            detail=(
+                "No se pudo cargar el artefacto SVM. Comprueba que el artefacto "
+                "corresponda a este modelo y que scikit-learn sea compatible. "
+                f"Detalle: {exc}"
+            ),
         )
 
 
@@ -81,8 +116,8 @@ def schema():
             for name in artifact["feature_cols"]
         ],
         "target": artifact.get("target", "diseases"),
-        "models": list(artifact["models"].keys()),
-        "default_model": artifact["default_model"],
+        "models": [MODEL_NAME],
+        "default_model": MODEL_NAME,
     }
 
 
@@ -111,13 +146,7 @@ def predict(request: SymptomRequest):
         for column in feature_cols
     }
     patient = pd.DataFrame([row], columns=feature_cols)
-    model_name = request.model or artifact["default_model"]
-    if model_name not in artifact["models"]:
-        raise HTTPException(
-            status_code=422,
-            detail="El modelo seleccionado no está disponible. Actualiza la página y vuelve a elegirlo.",
-        )
-    model = artifact["models"][model_name]
+    model = artifact["svm"]
 
     try:
         disease = str(model.predict(patient)[0])
@@ -148,6 +177,6 @@ def predict(request: SymptomRequest):
         "disease": disease,
         "confidence": confidence,
         "top_predictions": top_predictions,
-        "model": model_name,
+        "model": MODEL_NAME,
     }
 
