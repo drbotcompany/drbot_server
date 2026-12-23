@@ -39,13 +39,11 @@ def load_artifact():
     if not MODEL_PATH.exists():
         raise HTTPException(
             status_code=503,
-            detail="No hay modelo entrenado. Entrena primero desde ModeloPredictivo.ipynb",
+            detail="No hay modelo entrenado.",
         )
     try:
         artifact = joblib.load(MODEL_PATH)
-        # The current artifact is the fitted SVM pipeline itself. Older
-        # training code may instead save a dictionary containing the pipeline
-        # and its feature list.
+
         if isinstance(artifact, dict):
             feature_cols = artifact.get("feature_cols")
             models = artifact.get("models")
@@ -65,14 +63,13 @@ def load_artifact():
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "El archivo guardado no contiene las columnas de síntomas "
-                    "esperadas. Genera de nuevo el artefacto SVM desde el notebook."
+                    "El archivo guardado no contiene las columnas de síntomas esperadas"
                 ),
             )
         if svm is None:
             raise HTTPException(
                 status_code=503,
-                detail="El artefacto no contiene un modelo SVM. Vuelve a entrenar y guardar el SVM desde el notebook.",
+                detail="El artefacto no contiene un modelo",
             )
         return {
             "svm": svm,
@@ -85,8 +82,7 @@ def load_artifact():
         raise HTTPException(
             status_code=500,
             detail=(
-                "No se pudo cargar el artefacto SVM. Comprueba que el artefacto "
-                "corresponda a este modelo y que scikit-learn sea compatible. "
+                "No se pudo cargar el artefacto "
                 f"Detalle: {exc}"
             ),
         )
@@ -151,8 +147,7 @@ def predict(request: SymptomRequest):
     try:
         disease = str(model.predict(patient)[0])
         probabilities = model.predict_proba(patient)[0]
-        # Pipeline expone classes_ en versiones recientes de scikit-learn;
-        # el último paso funciona también en versiones que no lo expongan.
+        
         classes = getattr(model, "classes_", None)
         if classes is None and hasattr(model, "steps"):
             classes = model.steps[-1][1].classes_
