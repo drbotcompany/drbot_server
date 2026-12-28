@@ -1,4 +1,5 @@
-﻿from pathlib import Path
+﻿# Librerías
+from pathlib import Path
 import joblib
 import pandas as pd
 import sklearn.compose._column_transformer as _column_transformer
@@ -6,21 +7,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+# Constantes
+MODEL_PATH = Path(__file__).with_name("drbot_modelo_SVM.joblib")    # Archivo con el modelo entrenado
+MODEL_NAME = "SVM"                                                  # Modelo entrenado
 
-MODEL_PATH = Path(__file__).with_name("drbot_modelo_SVM.joblib")
-MODEL_NAME = "SVM"
-
-# Algunos modelos guardados con versiones anteriores de scikit-learn guardan
-# una referencia a esta clase interna. Se define el nombre para que joblib
-# pueda reconstruir el ColumnTransformer al cargar el artefacto.
 if not hasattr(_column_transformer, "_RemainderColsList"):
     class _RemainderColsList(list):
         pass
 
     _column_transformer._RemainderColsList = _RemainderColsList
 
+# Nombre de la API
 app = FastAPI(title="DRBOT - Predicción por síntomas")
-# Autoriza las páginas locales del portal a llamar a la API desde el navegador.
+
+# Autoriza las páginas locales del portal a llamar a la API desde el navegador (CORS).
 # En el despliegue habrá que añadir aquí el dominio HTTPS del portal.
 app.add_middleware(
     CORSMiddleware,
@@ -32,65 +32,68 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-
+# Clase para definir los síntomas recibidos en la petición.
 class SymptomRequest(BaseModel):
-    # El cliente envía los nombres internos de los síntomas seleccionados.
+    # Lista de síntomas seleccionados en la aplicación web.
     symptoms: list[str]
 
-
+# Función para cargar el modelo entrenado desde el archivo.
 def load_artifact():
-    """Carga el modelo y valida que incluya las columnas de síntomas."""
     if not MODEL_PATH.exists():
-        # La API no puede predecir si no se ha copiado el modelo junto a api.py.
+        # Comprobación de error para modelo no entrenado
         raise HTTPException(
             status_code=503,
             detail="No hay modelo entrenado.",
         )
     try:
-        # Hay artefactos antiguos guardados como diccionario y artefactos
-        # actuales que contienen directamente el pipeline entrenado.
+        # Cargar el artefacto que vamos a emplear desde el archivo .joblib
         artifact = joblib.load(MODEL_PATH)
 
         if isinstance(artifact, dict):
-            # Extrae las columnas y busca el clasificador SVM entre los modelos guardados.
+            # Buscar los datos del modelo entrenado.
             feature_cols = artifact.get("feature_cols")
             models = artifact.get("models")
             if isinstance(models, dict):
+                # Busca el nombre del modelo a recuperar (En caso de que haya más de 1).
                 svm = next(
                     (value for name, value in models.items() if "svm" in str(name).casefold()),
                     None,
                 )
             else:
+                # Obtiene el modelo si el artefacto solo contiene uno.
                 svm = artifact.get("model")
         else:
-            # Para un pipeline directo, recupera las columnas del preprocesador.
+            # Recupera las columnas del preprocesador.
             svm = artifact
             preprocessor = getattr(svm, "named_steps", {}).get("preprocessor")
             feature_cols = getattr(preprocessor, "feature_names_in_", None)
 
+        # En caso de que no haya datos con los que ha sido entrenado el modelo, muestra el error
         if feature_cols is None:
-            # Sin esta lista no se pueden ordenar ni validar los síntomas recibidos.
             raise HTTPException(
                 status_code=503,
                 detail=(
                     "El archivo guardado no contiene las columnas de síntomas esperadas"
                 ),
             )
+        # En caso de que no haya modelo entrenado, muestra error.
         if svm is None:
             raise HTTPException(
                 status_code=503,
                 detail="El artefacto no contiene un modelo",
             )
         return {
-            # Devuelve un formato uniforme, independientemente de cómo se guardó el artefacto.
+            # Devuelve el modelo, los síntomas y la variable objetivo a predecir.
             "svm": svm,
             "feature_cols": list(feature_cols),
             "target": artifact.get("target", "diseases") if isinstance(artifact, dict) else "diseases",
         }
+    # Vuelve a lanzar los errores HTTP para conservar su código y mensaje.
     except HTTPException:
-        # Vuelve a lanzar los errores intencionados sin convertirlos en error 500.
         raise
+    # Lanza excepción en caso de cualquier otro error
     except Exception as exc:
+        # Devuelve un error HTTP legible si el modelo no puede procesar la entrada.
         raise HTTPException(
             status_code=500,
             detail=(
@@ -99,30 +102,27 @@ def load_artifact():
             ),
         )
 
-
+# Convierte el nombre de un síntoma a un formato legible.
 def readable_symptom(name: str) -> str:
-    """Convierte el nombre interno de un síntoma en una etiqueta legible."""
-    # Ejemplo: "dolor_de_cabeza" se muestra como "Dolor de cabeza".
     return name.replace("_", " ").strip().capitalize()
 
 
+# Endpoints habilitados
+
+# Comprueba el estado de la API y si existe el archivo del modelo.
 @app.get("/health")
 def health():
-    """Informa si la API responde y si el archivo del modelo está disponible."""
-    # Esta comprobación confirma que el servicio está activo y que el archivo existe.
-    # No carga el modelo ni verifica que el artefacto sea válido.
     return {
         "api": "ok",
         "modelo_disponible": MODEL_PATH.exists(),
     }
 
-
+# Devuelve los síntomas disponibles, la variable objetivo y el modelo configurado.
 @app.get("/schema")
 def schema():
-    """Devuelve la lista de síntomas y los modelos disponibles para el portal."""
     artifact = load_artifact()
     return {
-        # "name" se envía en la petición; "label" es el texto que ve el usuario.
+        # Incluye el nombre interno y la etiqueta legible de cada síntoma.
         "symptoms": [
             {
                 "name": name,
@@ -130,22 +130,22 @@ def schema():
             }
             for name in artifact["feature_cols"]
         ],
-        # Indica la variable que predice el modelo y los nombres del modelo publicado.
+        # Indica la variable objetivo y el modelo que se usará para predecir.
         "target": artifact.get("target", "diseases"),
         "models": [MODEL_NAME],
         "default_model": MODEL_NAME,
     }
 
-
+# Realiza una predicción a partir de los síntomas seleccionados por el usuario.
 @app.post("/predict")
 def predict(request: SymptomRequest):
-    """Predice una enfermedad a partir de los síntomas seleccionados."""
     artifact = load_artifact()
     feature_cols = artifact["feature_cols"]
-    # Un conjunto elimina selecciones duplicadas y permite comparar síntomas fácilmente.
+    
+    # Guarda los síntomas seleccionados para validarlos y construir la entrada del modelo.
     selected = set(request.symptoms)
 
-    # Rechaza valores que el modelo no conoce antes de preparar la entrada.
+    # Rechaza la petición si contiene síntomas que el modelo no reconoce.
     unknown = sorted(selected.difference(feature_cols))
     if unknown:
         raise HTTPException(
@@ -154,45 +154,43 @@ def predict(request: SymptomRequest):
             + ", ".join(readable_symptom(name) for name in unknown),
         )
 
-    # No se calcula una predicción si no se ha marcado ningún síntoma.
+    # Exige al menos un síntoma para calcular la predicción.
     if not selected:
         raise HTTPException(
             status_code=422,
             detail="Selecciona al menos un síntoma.",
         )
 
-    # Construye una fila binaria completa: 1 para los síntomas elegidos y 0
-    # para los demás, respetando exactamente el orden usado al entrenar.
+    # Construye una fila con 1 para los síntomas seleccionados y 0 para los demás.
     row = {
         column: int(column in selected)
         for column in feature_cols
     }
+    # Crea el DataFrame de entrada respetando el orden de columnas del entrenamiento.
     patient = pd.DataFrame([row], columns=feature_cols)
     model = artifact["svm"]
 
     try:
-        # Obtiene la clase ganadora y las probabilidades para todas las clases.
-        disease = str(model.predict(patient)[0])
+        # Calcula las probabilidades para el paciente.
         probabilities = model.predict_proba(patient)[0]
-        
-        # Las clases pueden estar expuestas por el pipeline o por su clasificador final.
-        classes = getattr(model, "classes_", None)
-        if classes is None and hasattr(model, "steps"):
-            classes = model.steps[-1][1].classes_
-        if classes is None:
-            raise ValueError("El modelo no expone las clases de predicción.")
-        confidence = float(probabilities.max())
-        # Ordena las probabilidades y selecciona hasta tres resultados para mostrar.
-        top_indexes = probabilities.argsort()[-3:][::-1]
+        # Obtiene las etiquetas de las clases que corresponden a esas probabilidades.
+        classes = getattr(model, "classes_", model.steps[-1][1].classes_)
+
+        # Ordena los índices por probabilidad y conserva los tres primeros.
+        top_indexes = probabilities.argsort()[::-1][:3]
         top_predictions = [
             {
-                "disease": str(classes[index]),
-                "confidence": float(probabilities[index]),
+                "disease": str(classes[i]),
+                "confidence": float(probabilities[i]),
             }
-            for index in top_indexes
+            for i in top_indexes
         ]
+
+        # Toma el resultado más probable como predicción principal.
+        disease = top_predictions[0]["disease"]
+        confidence = top_predictions[0]["confidence"]
+
     except Exception as exc:
-        # Devuelve un error HTTP legible si el modelo no puede procesar la entrada.
         raise HTTPException(
             status_code=422,
             detail=f"No se pudo calcular la predicción: {exc}",
