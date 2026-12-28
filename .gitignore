@@ -1,0 +1,12 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Entornos y configuración local
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
