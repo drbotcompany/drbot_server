@@ -8,13 +8,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 # Constantes
-MODEL_PATH = Path(__file__).with_name("drbot_modelo_SVM.joblib")    # Archivo con el modelo entrenado
-MODEL_NAME = "SVM"                                                  # Modelo entrenado
+MODEL_PATH = Path(__file__).with_name("drbot_modelo_SVM.joblib")    # Archivo con el modelo entrenado (SVM actual)
+MODEL_NAME = "SVM"                                                  # Nombre del modelo por defecto
 
+# Parche para compatibilidad scikit-learn 1.7+ con ColumnTransformer pickleado en 1.6
 if not hasattr(_column_transformer, "_RemainderColsList"):
     class _RemainderColsList(list):
         pass
-
     _column_transformer._RemainderColsList = _RemainderColsList
 
 # Nombre de la API
@@ -32,121 +32,193 @@ app.add_middleware(
     allow_headers=["Content-Type"],
 )
 
-# Clase para definir los síntomas recibidos en la petición.
+
 class SymptomRequest(BaseModel):
     # Lista de síntomas seleccionados en la aplicación web.
     symptoms: list[str]
 
-# Función para cargar el modelo entrenado desde el archivo.
-def load_artifact():
+
+# ---------------------------------------------------------------------------
+# Utilidades de modelo
+# ---------------------------------------------------------------------------
+
+def readable_symptom(name: str) -> str:
+    return name.replace("_", " ").strip().capitalize()
+
+
+def _to_list(val):
+    """Convierte a lista si es array/ndarray, otherwise devuelve como está."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return list(val)
+    # Probablemente sea numpy array
+    try:
+        return list(val)
+    except Exception:
+        return val
+
+
+def load_artifact_svm():
+    """Carga el artefacto SVM actual (pipeline con CalibratedClassifierCV)."""
     if not MODEL_PATH.exists():
-        # Comprobación de error para modelo no entrenado
         raise HTTPException(
             status_code=503,
             detail="No hay modelo entrenado.",
         )
     try:
-        # Cargar el artefacto que vamos a emplear desde el archivo .joblib
         artifact = joblib.load(MODEL_PATH)
-
+        # El artifact puede ser un dict antiguo o un Pipeline actual
         if isinstance(artifact, dict):
-            # Buscar los datos del modelo entrenado.
-            feature_cols = artifact.get("feature_cols")
+            # Artefacto viejo: {"models": {...}, "feature_cols": [...], ...}
             models = artifact.get("models")
             if isinstance(models, dict):
-                # Busca el nombre del modelo a recuperar (En caso de que haya más de 1).
+                # Busca cualquier entrada que contenga "svm"
                 svm = next(
                     (value for name, value in models.items() if "svm" in str(name).casefold()),
                     None,
                 )
             else:
-                # Obtiene el modelo si el artefacto solo contiene uno.
                 svm = artifact.get("model")
+            if svm is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="El artefacto no contiene un modelo SVM.",
+                )
+            feature_cols = _to_list(artifact.get("feature_cols"))
+            target = artifact.get("target", "diseases") if isinstance(artifact, dict) else "diseases"
+            return {"svm": svm, "feature_cols": feature_cols, "target": target}
         else:
-            # Recupera las columnas del preprocesador.
+            # Artifact actual: pipeline directamente (SVM pipeline con CalibratedClassifierCV)
             svm = artifact
+            # El pipeline tiene steps: [('preprocessor', ...), ('model', CalibratedClassifierCV(...))]
             preprocessor = getattr(svm, "named_steps", {}).get("preprocessor")
-            feature_cols = getattr(preprocessor, "feature_names_in_", None)
-
-        # En caso de que no haya datos con los que ha sido entrenado el modelo, muestra el error
-        if feature_cols is None:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "El archivo guardado no contiene las columnas de síntomas esperadas"
-                ),
+            feature_cols = _to_list(
+                getattr(preprocessor, "feature_names_in_", None) if preprocessor else None
             )
-        # En caso de que no haya modelo entrenado, muestra error.
-        if svm is None:
-            raise HTTPException(
-                status_code=503,
-                detail="El artefacto no contiene un modelo",
-            )
-        return {
-            # Devuelve el modelo, los síntomas y la variable objetivo a predecir.
-            "svm": svm,
-            "feature_cols": list(feature_cols),
-            "target": artifact.get("target", "diseases") if isinstance(artifact, dict) else "diseases",
-        }
-    # Vuelve a lanzar los errores HTTP para conservar su código y mensaje.
+            # Extraer target si está disponible
+            target = getattr(svm, "target_", "diseases") if hasattr(svm, "target_") else "diseases"
+            return {"svm": svm, "feature_cols": feature_cols, "target": target}
     except HTTPException:
         raise
-    # Lanza excepción en caso de cualquier otro error
     except Exception as exc:
-        # Devuelve un error HTTP legible si el modelo no puede procesar la entrada.
         raise HTTPException(
             status_code=500,
-            detail=(
-                "No se pudo cargar el artefacto "
-                f"Detalle: {exc}"
-            ),
+            detail=f"No se pudo cargar el artefacto SVM: {exc}",
         )
 
-# Convierte el nombre de un síntoma a un formato legible.
-def readable_symptom(name: str) -> str:
-    return name.replace("_", " ").strip().capitalize()
+
+def load_artifact_ensemble():
+    """Carga el artefacto antiguo que contiene Random Forest + MLP.
+
+    El archivo drbot_modelos_enfermedad.joblib (commit df9f4778) guarda un dict:
+    {
+        "models": {
+            "Random Forest": Pipeline(steps=[("preprocessor", ...), ("model", RandomForestClassifier...)]),
+            "Red neuronal MLP": Pipeline(steps=[("preprocessor", ...), ("model", MLPClassifier...)]),
+        },
+        "default_model": "Red neuronal MLP",
+        "feature_cols": [...],
+        "labels": [...],
+        "target": "diseases",
+        "dataset": "Symptoms to Diseases",
+    }
+    """
+    old_path = Path(__file__).with_name("drbot_modelos_enfermedad.joblib")
+    if not old_path.exists():
+        return None
+    try:
+        artifact = joblib.load(old_path)
+        if isinstance(artifact, dict):
+            models = artifact.get("models", {})
+            feature_cols = _to_list(artifact.get("feature_cols"))
+            labels = artifact.get("labels", [])
+            target = artifact.get("target", "diseases")
+            return {
+                "models": models,               # dict name -> Pipeline
+                "feature_cols": feature_cols,
+                "labels": _to_list(labels) if labels is not None else None,
+                "target": target,
+            }
+        else:
+            return None
+    except Exception as exc:
+        print(f"Warning: no se pudo cargar artefacto ensemble antiguo: {exc}")
+        return None
 
 
-# Endpoints habilitados
+def _prepare_row(feature_cols: list, selected: set) -> pd.DataFrame:
+    """Construye el DataFrame de entrada 1×N con 1/0 por síntoma."""
+    if not feature_cols:
+        return pd.DataFrame()
+    row = {column: int(column in selected) for column in feature_cols}
+    return pd.DataFrame([row], columns=feature_cols)
 
-# Comprueba el estado de la API y si existe el archivo del modelo.
+
+def _predict_model(model, patient: pd.DataFrame):
+    """Ejecuta predict_proba y devuelve (classes, probabilities)."""
+    if patient.empty:
+        raise HTTPException(status_code=422, detail="DataFrame de paciente vacío")
+    try:
+        proba = model.predict_proba(patient)[0]
+        classes = model.classes_ if hasattr(model, "classes_") else getattr(model.steps[-1][1], "classes_", None)
+        return classes, proba
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Error prediciendo con modelo: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
 @app.get("/health")
 def health():
+    artifact_svm = load_artifact_svm()
+    artifact_ensemble = load_artifact_ensemble()
+    has_ensemble = artifact_ensemble is not None
     return {
         "api": "ok",
-        "modelo_disponible": MODEL_PATH.exists(),
+        "modelo_disponible": True,
+        "modelo": MODEL_NAME,
+        "modelos_disponibles": {"SVM": True, "ensemble": has_ensemble},
     }
 
-# Devuelve los síntomas disponibles, la variable objetivo y el modelo configurado.
+
 @app.get("/schema")
 def schema():
-    artifact = load_artifact()
+    artifact_svm = load_artifact_svm()
+    artifact_ensemble = load_artifact_ensemble()
+
+    # Usar _to_list para asegurar que sea lista Python, no array numpy
+    fc_svm = _to_list(artifact_svm.get("feature_cols"))
+    fc_ens = _to_list(artifact_ensemble.get("feature_cols")) if artifact_ensemble else None
+    feature_cols = fc_svm if fc_svm else (fc_ens if fc_ens else [])
+
+    models_info = [MODEL_NAME]
+    if artifact_ensemble and isinstance(artifact_ensemble.get("models"), dict):
+        models_info.extend(sorted(artifact_ensemble["models"].keys()))
+
     return {
-        # Incluye el nombre interno y la etiqueta legible de cada síntoma.
         "symptoms": [
-            {
-                "name": name,
-                "label": readable_symptom(name),
-            }
-            for name in artifact["feature_cols"]
+            {"name": name, "label": readable_symptom(name)}
+            for name in feature_cols
         ],
-        # Indica la variable objetivo y el modelo que se usará para predecir.
-        "target": artifact.get("target", "diseases"),
-        "models": [MODEL_NAME],
+        "target": artifact_svm.get("target") or artifact_ensemble.get("target") or "diseases",
+        "models": models_info,
         "default_model": MODEL_NAME,
     }
 
-# Realiza una predicción a partir de los síntomas seleccionados por el usuario.
+
 @app.post("/predict")
 def predict(request: SymptomRequest):
-    artifact = load_artifact()
-    feature_cols = artifact["feature_cols"]
-    
-    # Guarda los síntomas seleccionados para validarlos y construir la entrada del modelo.
+    artifact_svm = load_artifact_svm()
+    artifact_ensemble = load_artifact_ensemble()
+
+    feature_cols = _to_list(artifact_svm.get("feature_cols")) or []
     selected = set(request.symptoms)
 
-    # Rechaza la petición si contiene síntomas que el modelo no reconoce.
-    unknown = sorted(selected.difference(feature_cols))
+    # Validación contra los feature_cols del SVM (principal)
+    unknown = sorted(selected.difference(set(feature_cols)))
     if unknown:
         raise HTTPException(
             status_code=422,
@@ -154,53 +226,95 @@ def predict(request: SymptomRequest):
             + ", ".join(readable_symptom(name) for name in unknown),
         )
 
-    # Exige al menos un síntoma para calcular la predicción.
     if not selected:
         raise HTTPException(
             status_code=422,
             detail="Selecciona al menos un síntoma.",
         )
 
-    # Construye una fila con 1 para los síntomas seleccionados y 0 para los demás.
-    row = {
-        column: int(column in selected)
-        for column in feature_cols
-    }
-    # Crea el DataFrame de entrada respetando el orden de columnas del entrenamiento.
-    patient = pd.DataFrame([row], columns=feature_cols)
-    model = artifact["svm"]
+    # --- Predicción con SVM (principal) ---
+    svm_model = artifact_svm["svm"]
+    patient = _prepare_row(feature_cols, selected)
+    svm_classes, svm_probs = _predict_model(svm_model, patient)
 
-    try:
-        # Calcula las probabilidades para el paciente.
-        probabilities = model.predict_proba(patient)[0]
-        # Obtiene las etiquetas de las clases que corresponden a esas probabilidades.
-        classes = getattr(model, "classes_", model.steps[-1][1].classes_)
+    # Predicción principal SVM
+    top_svm_idx = svm_probs.argsort()[-3:][::-1]
+    top_svm_predictions = [
+        {"disease": str(svm_classes[i]), "confidence": float(svm_probs[i])}
+        for i in top_svm_idx
+    ]
+    disease_svm = str(top_svm_predictions[0]["disease"])
+    confidence_svm = float(top_svm_predictions[0]["confidence"])
 
-        # Ordena los índices por probabilidad y conserva los tres primeros.
-        top_indexes = probabilities.argsort()[::-1][:3]
-        top_predictions = [
-            {
-                "disease": str(classes[i]),
-                "confidence": float(probabilities[i]),
+    # --- Predicción con ensemble (si está disponible) ---
+    ensemble_result = None
+    if artifact_ensemble and isinstance(artifact_ensemble.get("models"), dict):
+        models_dict = artifact_ensemble["models"]
+        try:
+            # Collect probas from each model
+            model_probas = []
+            model_names = []
+            for name, pipe in models_dict.items():
+                try:
+                    classes, proba = _predict_model(pipe, patient)
+                except Exception:
+                    # Intento alternativo: usar solo el classifier del pipeline
+                    clf = pipe.named_steps["model"]
+                    classes, proba = _predict_model(clf, patient)
+                model_probas.append(proba)
+                model_names.append(name)
+
+            # Media simple de probabilidades (candidato ensemble)
+            avg_proba = sum(model_probas) / len(model_probas)
+
+            # Top-3 del ensemble usando las labels guardadas o las classes del primer modelo
+            classes = artifact_ensemble.get("labels")
+            if classes is None:
+                first_pipe = list(models_dict.values())[0]
+                classes = first_pipe.classes_ if hasattr(first_pipe, "classes_") else getattr(first_pipe.steps[-1][1], "classes_", None)
+
+            top_idx = avg_proba.argsort()[-3:][::-1]
+            top_ensemble_predictions = [
+                {"disease": str(classes[i]), "confidence": float(avg_proba[i])}
+                for i in top_idx
+            ]
+
+            # Acuerdo: cuántos de los modelos coinciden en el top-1
+            top1_per_model = []
+            for proba in model_probas:
+                mi = proba.argmax()
+                top1_per_model.append(str(classes[mi]) if classes is not None else str(proba[mi]))
+            agreement = sum(
+                1 for i in range(len(model_names) - 1)
+                if top1_per_model[i] == top1_per_model[i + 1]
+            ) / (len(model_names) - 1) if len(model_names) > 1 else 1.0
+
+            ensemble_result = {
+                "model": "ensemble_media",
+                "top_predictions": top_ensemble_predictions,
+                "agreement": round(float(agreement), 2),
+                "models_participated": model_names,
             }
-            for i in top_indexes
-        ]
+        except Exception as exc:
+            print(f"Warning: ensemble calculation failed: {exc}")
+            ensemble_result = {
+                "model": "ensemble_media",
+                "error": str(exc),
+                "top_predictions": [],
+                "agreement": 0.0,
+                "models_participated": [],
+            }
 
-        # Toma el resultado más probable como predicción principal.
-        disease = top_predictions[0]["disease"]
-        confidence = top_predictions[0]["confidence"]
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"No se pudo calcular la predicción: {exc}",
-        )
-
-    # Estructura de respuesta que consume la interfaz web.
+    # --- Devolver respuesta unificada ---
     return {
-        "disease": disease,
-        "confidence": confidence,
-        "top_predictions": top_predictions,
+        "disease": disease_svm,
+        "confidence": confidence_svm,
+        "top_predictions": top_svm_predictions,
         "model": MODEL_NAME,
+        # Campos adicionales para el frontend y la memoria del proyecto
+        "ensemble": ensemble_result,  # None si no hay artefacto viejo; si hay, dict con top-k y agreement
+        "models_available": [
+            MODEL_NAME,
+        ]
+        + (sorted(artifact_ensemble["models"].keys()) if (artifact_ensemble and isinstance(artifact_ensemble.get("models"), dict)) else []),
     }
-
