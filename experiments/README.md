@@ -26,8 +26,8 @@ y no se obtiene una ventaja clara frente al SVM individual.
 
 ### Alternativa explorada: fusión por ranking
 
-Como alternativa se implementaron tres métodos de fusión por posición,
-alineando siempre por **nombre de enfermedad** (no por índice):
+Se implementaron tres métodos de fusión por posición, alineando siempre por
+**nombre de enfermedad** (no por índice):
 
 - **RRF (Reciprocal Rank Fusion)**: `sum(w_i / (k + rank_i))`, con `k=60`.
   Mayor puntuación es mejor.
@@ -36,27 +36,56 @@ alineando siempre por **nombre de enfermedad** (no por índice):
 - **Votación top-5**: suma de pesos de los modelos que colocan la enfermedad
   en su top-5; desempate por rango medio y RRF.
 
+Además se añadió un **corte top-K por modelo** (`rank_cutoff`): cada modelo
+solo aporta para las enfermedades dentro de su top-K. En RRF las demás
+aportan 0; en Borda las fuera del top-K se tratan como puesto K+1. Así se
+evita que las posiciones bajas de RF (ruido) dominen la fusión.
+
 La demo compara pesos iguales, pesos heurísticos (SVM 50 % / MLP 30 % / RF 20 %)
 y solo SVM + MLP. **Las ponderaciones son heurísticas, no validadas.**
 
-### Resultado de la demo
+### Resultados de las pruebas
 
-Síntomas: `fever`, `cough`, `shortness_of_breath`.
+Se probaron seis conjuntos de síntomas (`--grid`):
 
-| Modelo | Top-1 | Confianza |
-|---|---|---|
-| SVM | sepsis | 0.2260 |
-| MLP | interstitial lung disease | 0.1589 |
-| Random Forest | pain after an operation | 0.0026 |
+| Caso | Síntomas | Top-1 SVM | Top-1 con fusión (sin corte) | Top-1 con corte top-10 |
+|---|---|---|---|---|
+| Respiratorio | fiebre, tos, disnea | sepsis | interstitial lung disease | interstitial lung disease |
+| Urinario | dolor al orinar, polaquiuria, dolor abdominal bajo, fiebre | urinary tract infection | urinary tract infection | urinary tract infection |
+| Neuro | cefalea, mareo, náusea, vómito | drug reaction | intracerebral hemorrhage | labyrinthitis |
+| Garganta | dolor de garganta, fiebre, tos, estornudos | tracheitis | tracheitis | tracheitis |
+| Piel | erupción, picor, fiebre, fatiga | viral exanthem | lyme disease | impetigo |
+| Cardiaco | opresión torácica, dolor punzante, disnea, palpitaciones | pericarditis | pericarditis | pericarditis |
 
-Con pesos iguales, RRF, Borda y votación top-5 colocan en primer lugar
-`interstitial lung disease` (SVM #2, MLP #1, RF #20), por delante de `sepsis`
-(SVM #1, MLP #8, RF #193). Con SVM + MLP pasa lo mismo.
+- En 3 de 6 casos (urinario, garganta y cardiaco) la fusión coincide con el SVM.
+- En los otros 3 cambia el top-1, y sin corte aparecen resultados poco
+  plausibles (`intracerebral hemorrhage`, `lyme disease`) que desaparecen al
+  limitar RF a su top-10/top-20 o al excluir RF (SVM + MLP).
+- Con solo SVM + MLP, la fusión es estable y suele dar el mismo top-1 que el
+  corte top-10.
 
-Observación importante: la fusión por ranking evita comparar probabilidades de
-escalas distintas, pero **no corrige que Random Forest tenga un ranking casi
-arbitrario** (sus probabilidades son casi planas). Sin el dataset etiquetado no
-se puede afirmar que esta fusión mejore al SVM.
+### Diagnóstico: Random Forest como ruido
+
+`--noise-check` mantiene SVM y MLP fijos y sustituye el ranking de RF por
+permutaciones aleatorias (100 ensayos por defecto). En el caso respiratorio
+con pesos iguales:
+
+- Sin corte, el top-1 real (`interstitial lung disease`) solo aparece en el
+  17 % de las permutaciones; el resultado cambia mucho si se altera RF.
+- Con corte top-10, el top-1 real se mantiene en el 95 % de las permutaciones.
+
+En el caso neuro pasa algo similar: sin corte el top-1 real es
+`intracerebral hemorrhage` (y permutando RF salen `labyrinthitis`, `concussion`,
+etc.); con corte top-10 sale `labyrinthitis` en más del 80 % de las permutaciones.
+Conclusión: **el ranking completo de RF es casi ruido**; el corte top-K reduce
+su influencia, pero no convierte el ensemble en validado.
+
+### Conclusión
+
+La fusión por ranking evita comparar probabilidades de escalas distintas, pero
+**no hay datos etiquetados para demostrar que supere al SVM**. Sin esa
+validación, el modelo oficial sigue siendo el SVM y estas fusiones quedan como
+estudio comparativo en `experiments/`.
 
 ### Líneas futuras
 
@@ -65,11 +94,24 @@ se puede afirmar que esta fusión mejore al SVM.
   F1-macro y top-K accuracy.
 - Calibrar Random Forest y MLP antes de combinarlos (`CalibratedClassifierCV`,
   regresión isotónica, etc.).
-- Probar a limitar la contribución de cada modelo a su top-K para reducir el
-  ruido de las posiciones bajas.
+- Explorar fusión solo SVM + MLP con corte top-K, que fue la variante más
+  estable en las pruebas.
 
-### Ejecución de la demostración
+### Ejecución
 
 ```bash
+# Demo completa (pesos iguales, sin corte)
 python experiments/ensemble_experiment.py
+
+# Un escenario concreto
+python experiments/ensemble_experiment.py --weights svm_mlp --cutoff 10
+
+# Rejilla de escenarios y cutoffs
+python experiments/ensemble_experiment.py --grid
+
+# Diagnóstico de ruido de RF
+python experiments/ensemble_experiment.py --noise-check --cutoff 10
+
+# Otro conjunto de síntomas
+python experiments/ensemble_experiment.py --symptoms "headache,dizziness,nausea,vomiting" --grid
 ```
