@@ -11,7 +11,7 @@ entrenados con Scikit-Learn:
 Se mantiene únicamente como documentación y estudio comparativo. NO se importa
 desde `api.py` ni afecta al endpoint `/predict` de producción, que usa solo el SVM.
 
-Motivo del descarte:
+Motivo del descarte de la media de probabilidades:
     Las probabilidades de los tres modelos no son comparables directamente:
     - SVM ya está calibrado (CalibratedClassifierCV, método sigmoide).
     - MLP no está calibrado.
@@ -20,10 +20,18 @@ Motivo del descarte:
     Al promediar `predict_proba` en bruto los modelos discrepan (agreement 0.0)
     y no se obtiene una ventaja clara frente al SVM individual.
 
-Posibles líneas futuras:
-    - Calibrar Random Forest y MLP antes de promediar (CalibratedClassifierCV,
-      regresión isotónica, etc.).
-    - Usar fusión por rango (Reciprocal Rank Fusion) en lugar de media de probabilidades.
+Alternativa explorada en este experimento: fusión por ranking (rank fusion).
+    En lugar de promediar probabilidades, se combinan las POSICIONES (rankings)
+    que cada modelo asigna a cada enfermedad, alineando siempre por nombre de
+    enfermedad:
+    - RRF (Reciprocal Rank Fusion): suma ponderada de 1 / (k + posicion).
+    - Media de rangos (Borda): rango medio ponderado (menor es mejor).
+    - Votación top-K: cuántos modelos colocan la enfermedad en su top-K.
+
+    Estas variantes son también EXPERIMENTALES. Para adoptar cualquiera habría
+    que validarlas con el dataset etiquetado y comprobar que superan al SVM en
+    accuracy, F1-macro y top-K accuracy. Sin esa validación, el modelo oficial
+    sigue siendo el SVM y estas fusiones quedan solo como estudio comparativo.
 
 Uso (demostración):
     python experiments/ensemble_experiment.py
@@ -45,6 +53,11 @@ EXPERIMENT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EXPERIMENT_DIR.parent
 SVM_PATH = REPO_ROOT / "drbot_modelo_SVM.joblib"
 OLD_MODELS_PATH = EXPERIMENT_DIR / "drbot_modelos_enfermedad.joblib"
+
+# Ponderaciones de ejemplo (heurísticas, NO validadas con el dataset)
+EQUAL_WEIGHTS = {"SVM": 1 / 3, "Random Forest": 1 / 3, "Red neuronal MLP": 1 / 3}
+SVM_HEAVY_WEIGHTS = {"SVM": 0.5, "Random Forest": 0.2, "Red neuronal MLP": 0.3}
+SVM_MLP_WEIGHTS = {"SVM": 0.5, "Random Forest": 0.0, "Red neuronal MLP": 0.5}
 
 
 def _to_list(value):
@@ -100,14 +113,18 @@ def _proba(pipe, patient):
     return classes, probs
 
 
-def predict_ensemble(selected_symptoms):
-    """Ejecuta los tres modelos y devuelve el resultado del ensemble (media simple).
+def _rank_diseases(classes, probs):
+    """Devuelve [(enfermedad, probabilidad)] ordenado de mayor a menor.
 
-    Devuelve un dict con:
-        - 'svm': predicción individual del SVM
-        - 'ensemble': top-3 de la media de probabilidades + agreement
-        - 'per_model': top-1 de cada modelo
+    El desempate es alfabético para que el resultado sea determinista.
     """
+    pairs = [(str(c), float(p)) for c, p in zip(classes, probs)]
+    pairs.sort(key=lambda item: (-item[1], item[0]))
+    return pairs
+
+
+def _collect_models(selected_symptoms):
+    """Ejecuta los tres modelos y devuelve sus rankings alineados por nombre."""
     svm, feature_cols = load_svm()
     old = load_old_models()
     selected = set(selected_symptoms)
@@ -120,63 +137,243 @@ def predict_ensemble(selected_symptoms):
 
     patient = _prepare_row(feature_cols, selected)
 
-    svm_classes, svm_probs = _proba(svm, patient)
+    outputs = {}
 
-    def _top(classes, probs, k=3):
-        idx = probs.argsort()[-k:][::-1]
-        return [
-            {"disease": str(classes[i]), "confidence": float(probs[i])}
-            for i in idx
-        ]
-
-    svm_top = _top(svm_classes, svm_probs)
-
-    per_model = {}
-    model_probas = []
-
-    # SVM como un modelo más dentro del ensemble
-    model_probas.append(svm_probs)
-    per_model["SVM"] = svm_top[0]
-
-    for name, pipe in old["models"].items():
+    def _add(name, pipe):
         classes, probs = _proba(pipe, patient)
-        per_model[name] = _top(classes, probs, k=1)[0]
-        model_probas.append(probs)
+        ranked = _rank_diseases(classes, probs)
+        rank_map = {disease: pos + 1 for pos, (disease, _) in enumerate(ranked)}
+        outputs[name] = {
+            "ranked": ranked,
+            "rank_map": rank_map,
+            "prob_map": {disease: prob for disease, prob in ranked},
+        }
 
-    avg_proba = sum(model_probas) / len(model_probas)
-    labels = old.get("labels") or [str(c) for c in svm_classes]
-    ensemble_top = _top(labels, avg_proba)
+    _add("SVM", svm)
+    for name, pipe in old["models"].items():
+        _add(name, pipe)
 
-    # Acuerdo: proporción de modelos que coinciden en el top-1
-    top1 = [per_model[name]["disease"] for name in per_model]
-    n = len(top1)
-    agreement = sum(1 for i in range(n) for j in range(i + 1, n) if top1[i] == top1[j])
-    max_pairs = n * (n - 1) / 2
-    agreement_ratio = agreement / max_pairs if max_pairs else 1.0
+    return outputs, feature_cols
+
+
+def _normalize_weights(model_names, weights):
+    if weights is None:
+        return {name: 1.0 / len(model_names) for name in model_names}
+    missing = [name for name in model_names if name not in weights]
+    if missing:
+        raise ValueError(f"Faltan pesos para: {missing}")
+    total = sum(float(weights[name]) for name in model_names)
+    if total <= 0:
+        raise ValueError("La suma de pesos debe ser positiva.")
+    return {name: float(weights[name]) / total for name in model_names}
+
+
+def _top3(outputs, name):
+    top = []
+    for disease, prob in outputs[name]["ranked"][:3]:
+        top.append({"disease": disease, "confidence": round(prob, 6)})
+    return top
+
+
+def fuse_rankings(outputs, weights=None, rrf_k=60, vote_k=5, top_n=5):
+    """Combina rankings de varios modelos.
+
+    Métodos:
+      - RRF: sum(w_i / (rrf_k + rank_i)) -> mayor es mejor.
+      - Borda: mean_rank = sum(w_i * rank_i) / sum(w_i) -> menor es mejor.
+      - Top-K vote: sum(w_i if rank_i <= vote_k else 0) -> mayor es mejor;
+        desempate por rango medio y luego por RRF.
+
+    Todos los cálculos se hacen por nombre de enfermedad, no por índice.
+    """
+    model_names = list(outputs.keys())
+    normalized = _normalize_weights(model_names, weights)
+
+    first_model = model_names[0]
+    diseases = list(outputs[first_model]["rank_map"].keys())
+
+    rrf_scores = {}
+    mean_ranks = {}
+    vote_scores = {}
+
+    for disease in diseases:
+        rrf = 0.0
+        borda = 0.0
+        votes = 0.0
+        for name in model_names:
+            rank = outputs[name]["rank_map"][disease]
+            w = normalized[name]
+            rrf += w / (rrf_k + rank)
+            borda += w * rank
+            if rank <= vote_k:
+                votes += w
+        rrf_scores[disease] = rrf
+        mean_ranks[disease] = borda
+        vote_scores[disease] = votes
+
+    rrf_order = sorted(diseases, key=lambda d: (-rrf_scores[d], d))
+    borda_order = sorted(diseases, key=lambda d: (mean_ranks[d], d))
+    vote_order = sorted(
+        diseases,
+        key=lambda d: (-vote_scores[d], mean_ranks[d], -rrf_scores[d], d),
+    )
+
+    def _format(order, scores, score_key):
+        items = []
+        for pos, disease in enumerate(order[:top_n], start=1):
+            items.append(
+                {
+                    "rank": pos,
+                    "disease": disease,
+                    "score": round(float(scores[disease]), 6),
+                    "score_key": score_key,
+                    "model_ranks": {
+                        name: outputs[name]["rank_map"][disease]
+                        for name in model_names
+                    },
+                }
+            )
+        return items
 
     return {
-        "svm": {"top_predictions": svm_top},
-        "ensemble": {
-            "model": "ensemble_media",
-            "top_predictions": ensemble_top,
-            "agreement": round(agreement_ratio, 2),
-            "models_participated": list(per_model.keys()),
+        "weights": normalized,
+        "rrf": {
+            "method": "rrf",
+            "description": f"Reciprocal Rank Fusion (k={rrf_k}); mayor score es mejor",
+            "top_predictions": _format(rrf_order, rrf_scores, "rrf_score"),
         },
-        "per_model": per_model,
+        "borda": {
+            "method": "mean_rank",
+            "description": "Media ponderada de rangos; menor score es mejor",
+            "top_predictions": _format(borda_order, mean_ranks, "mean_rank"),
+        },
+        "topk_vote": {
+            "method": f"top{vote_k}_vote",
+            "description": f"Votación ponderada top-{vote_k}; mayor score es mejor",
+            "top_predictions": _format(vote_order, vote_scores, f"top{vote_k}_weight"),
+        },
     }
+
+
+def predict_ensemble(
+    selected_symptoms,
+    weights=None,
+    rrf_k=60,
+    vote_k=5,
+    top_n=5,
+):
+    """Ejecuta los tres modelos y devuelve la comparativa del experimento.
+
+    Incluye:
+      - SVM individual (modelo oficial).
+      - Top-3 por modelo.
+      - Media simple de probabilidades (DEPRECADA, solo como referencia).
+      - Fusión por ranking: RRF, media de rangos y votación top-K (EXPERIMENTAL).
+    """
+    outputs, _ = _collect_models(selected_symptoms)
+
+    model_names = list(outputs.keys())
+    normalized = _normalize_weights(model_names, weights)
+
+    per_model = {
+        name: {"top_predictions": _top3(outputs, name)}
+        for name in model_names
+    }
+
+    # Media simple de probabilidades (referencia descartada), alineada por nombre
+    diseases = list(outputs[model_names[0]]["prob_map"].keys())
+    avg_probs = {
+        disease: sum(
+            normalized[name] * outputs[name]["prob_map"][disease]
+            for name in model_names
+        )
+        for disease in diseases
+    }
+    avg_order = sorted(diseases, key=lambda d: (-avg_probs[d], d))
+    proba_average_top = [
+        {
+            "disease": disease,
+            "confidence": round(float(avg_probs[disease]), 6),
+        }
+        for disease in avg_order[:top_n]
+    ]
+
+    # Acuerdo: proporción de pares de modelos que coinciden en el top-1
+    top1 = [outputs[name]["ranked"][0][0] for name in model_names]
+    n = len(top1)
+    matching_pairs = sum(
+        1 for i in range(n) for j in range(i + 1, n) if top1[i] == top1[j]
+    )
+    max_pairs = n * (n - 1) // 2
+    agreement_ratio = matching_pairs / max_pairs if max_pairs else 1.0
+
+    return {
+        "svm": {"top_predictions": per_model["SVM"]["top_predictions"]},
+        "per_model": per_model,
+        "agreement": {
+            "ratio": round(agreement_ratio, 2),
+            "matching_pairs": matching_pairs,
+            "total_pairs": max_pairs,
+            "top1_by_model": dict(zip(model_names, top1)),
+        },
+        "probability_average": {
+            "model": "mean_proba_deprecated",
+            "top_predictions": proba_average_top,
+        },
+        "rank_fusion": fuse_rankings(
+            outputs, weights=weights, rrf_k=rrf_k, vote_k=vote_k, top_n=top_n
+        ),
+    }
+
+
+def _print_fusion(title, block, model_names):
+    print(f"\n{title}")
+    for item in block["top_predictions"]:
+        ranks = ", ".join(
+            f"{name} #{item['model_ranks'][name]}" for name in model_names
+        )
+        print(
+            f"  {item['rank']}. {item['disease']} "
+            f"[{item['score_key']}={item['score']}] ({ranks})"
+        )
+
+
+def _print_result(result, title):
+    model_names = list(result["per_model"].keys())
+    print(f"\n{'=' * 72}\n{title}\n{'=' * 72}")
+    print("Top-3 por modelo:")
+    for name in model_names:
+        preds = result["per_model"][name]["top_predictions"]
+        text = " | ".join(
+            f"{p['disease']} ({p['confidence']:.4f})" for p in preds
+        )
+        print(f"  {name}: {text}")
+
+    agr = result["agreement"]
+    print(
+        f"\nAcuerdo top-1: {agr['ratio']} "
+        f"({agr['matching_pairs']}/{agr['total_pairs']} pares coinciden)"
+    )
+
+    print("\n[DESCARTADO] Media simple de probabilidades (referencia):")
+    for p in result["probability_average"]["top_predictions"]:
+        print(f"  - {p['disease']}: {p['confidence']:.4f}")
+
+    fusion = result["rank_fusion"]
+    _print_fusion("[EXPERIMENTAL] RRF (Reciprocal Rank Fusion):", fusion["rrf"], model_names)
+    _print_fusion("[EXPERIMENTAL] Media de rangos (Borda):", fusion["borda"], model_names)
+    _print_fusion("[EXPERIMENTAL] Votación top-5:", fusion["topk_vote"], model_names)
 
 
 if __name__ == "__main__":
     demo = ["fever", "cough", "shortness_of_breath"]
     print("Síntomas de prueba:", demo)
-    result = predict_ensemble(demo)
-    print("\nSVM (modelo oficial):")
-    for p in result["svm"]["top_predictions"]:
-        print(f"  - {p['disease']}: {p['confidence']:.4f}")
-    print("\nEnsemble (media de los 3 modelos):")
-    for p in result["ensemble"]["top_predictions"]:
-        print(f"  - {p['disease']}: {p['confidence']:.4f}")
-    print("Acuerdo:", result["ensemble"]["agreement"])
-    print("\nTop-1 por modelo:")
-    for name, pred in result["per_model"].items():
-        print(f"  - {name}: {pred['disease']} ({pred['confidence']:.4f})")
+
+    equal_result = predict_ensemble(demo, weights=EQUAL_WEIGHTS)
+    _print_result(equal_result, "PESOS IGUALES (1/3 cada modelo)")
+
+    heavy_result = predict_ensemble(demo, weights=SVM_HEAVY_WEIGHTS)
+    _print_result(heavy_result, "PESOS HEURÍSTICOS SVM 50% / MLP 30% / RF 20%")
+
+    svm_mlp_result = predict_ensemble(demo, weights=SVM_MLP_WEIGHTS)
+    _print_result(svm_mlp_result, "SOLO SVM + MLP (SVM 50% / MLP 50% / RF 0%)")
