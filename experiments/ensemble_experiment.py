@@ -37,9 +37,6 @@ Uso (demostración):
     python experiments/ensemble_experiment.py
 """
 
-import copy
-import random
-from collections import Counter
 from pathlib import Path
 
 import joblib
@@ -178,22 +175,12 @@ def _top3(outputs, name):
     return top
 
 
-def fuse_rankings(
-    outputs,
-    weights=None,
-    rrf_k=60,
-    vote_k=5,
-    top_n=5,
-    rank_cutoff=None,
-):
+def fuse_rankings(outputs, weights=None, rrf_k=60, vote_k=5, top_n=5):
     """Combina rankings de varios modelos.
 
     Métodos:
       - RRF: sum(w_i / (rrf_k + rank_i)) -> mayor es mejor.
-        Con rank_cutoff, el modelo solo aporta si la enfermedad está en su top-K.
       - Borda: mean_rank = sum(w_i * rank_i) / sum(w_i) -> menor es mejor.
-        Con rank_cutoff, las enfermedades fuera del top-K del modelo se tratan
-        como si ocuparan el puesto K+1.
       - Top-K vote: sum(w_i if rank_i <= vote_k else 0) -> mayor es mejor;
         desempate por rango medio y luego por RRF.
 
@@ -216,14 +203,8 @@ def fuse_rankings(
         for name in model_names:
             rank = outputs[name]["rank_map"][disease]
             w = normalized[name]
-            if rank_cutoff is not None and rank > rank_cutoff:
-                effective_rank = rank_cutoff + 1
-                rrf_term = 0.0
-            else:
-                effective_rank = rank
-                rrf_term = 1.0 / (rrf_k + rank)
-            rrf += w * rrf_term
-            borda += w * effective_rank
+            rrf += w / (rrf_k + rank)
+            borda += w * rank
             if rank <= vote_k:
                 votes += w
         rrf_scores[disease] = rrf
@@ -254,23 +235,16 @@ def fuse_rankings(
             )
         return items
 
-    cutoff_text = "sin corte" if rank_cutoff is None else f"top-{rank_cutoff}"
     return {
         "weights": normalized,
-        "rank_cutoff": rank_cutoff,
         "rrf": {
             "method": "rrf",
-            "description": (
-                f"Reciprocal Rank Fusion (k={rrf_k}, {cutoff_text}); "
-                "mayor score es mejor"
-            ),
+            "description": f"Reciprocal Rank Fusion (k={rrf_k}); mayor score es mejor",
             "top_predictions": _format(rrf_order, rrf_scores, "rrf_score"),
         },
         "borda": {
             "method": "mean_rank",
-            "description": (
-                f"Media ponderada de rangos ({cutoff_text}); menor score es mejor"
-            ),
+            "description": "Media ponderada de rangos; menor score es mejor",
             "top_predictions": _format(borda_order, mean_ranks, "mean_rank"),
         },
         "topk_vote": {
@@ -287,7 +261,6 @@ def predict_ensemble(
     rrf_k=60,
     vote_k=5,
     top_n=5,
-    rank_cutoff=None,
 ):
     """Ejecuta los tres modelos y devuelve la comparativa del experimento.
 
@@ -348,12 +321,7 @@ def predict_ensemble(
             "top_predictions": proba_average_top,
         },
         "rank_fusion": fuse_rankings(
-            outputs,
-            weights=weights,
-            rrf_k=rrf_k,
-            vote_k=vote_k,
-            top_n=top_n,
-            rank_cutoff=rank_cutoff,
+            outputs, weights=weights, rrf_k=rrf_k, vote_k=vote_k, top_n=top_n
         ),
     }
 
@@ -397,160 +365,15 @@ def _print_result(result, title):
     _print_fusion("[EXPERIMENTAL] Votación top-5:", fusion["topk_vote"], model_names)
 
 
-WEIGHT_SCENARIOS = {
-    "equal": ("Pesos iguales (1/3 cada modelo)", EQUAL_WEIGHTS),
-    "svm_heavy": ("SVM 50% / MLP 30% / RF 20%", SVM_HEAVY_WEIGHTS),
-    "svm_mlp": ("Solo SVM 50% / MLP 50% / RF 0%", SVM_MLP_WEIGHTS),
-}
-
-
-def rf_permutation_check(
-    selected_symptoms,
-    trials=100,
-    cutoff=10,
-    weights=None,
-    rrf_k=60,
-    top_n=1,
-    seed=42,
-):
-    """Diagnóstico: compara el ranking real de RF con rankings aleatorios.
-
-    Mantiene SVM y MLP fijos y sustituye el ranking de Random Forest por
-    permutaciones aleatorias. Si el resultado de la fusión cambia mucho,
-    el ranking de RF aporta sobre todo ruido.
-    """
-    outputs, _ = _collect_models(selected_symptoms)
-    diseases = list(outputs["Random Forest"]["rank_map"].keys())
-
-    real_top = fuse_rankings(
-        outputs,
-        weights=weights,
-        rrf_k=rrf_k,
-        rank_cutoff=cutoff,
-        top_n=top_n,
-    )["rrf"]["top_predictions"][0]["disease"]
-
-    rng = random.Random(seed)
-    counts = Counter()
-    for _ in range(trials):
-        shuffled = copy.deepcopy(outputs)
-        perm = diseases[:]
-        rng.shuffle(perm)
-        shuffled["Random Forest"]["rank_map"] = {
-            disease: pos + 1 for pos, disease in enumerate(perm)
-        }
-        top = fuse_rankings(
-            shuffled,
-            weights=weights,
-            rrf_k=rrf_k,
-            rank_cutoff=cutoff,
-            top_n=top_n,
-        )["rrf"]["top_predictions"][0]["disease"]
-        counts[top] += 1
-
-    return {
-        "real_top": real_top,
-        "cutoff": cutoff,
-        "trials": trials,
-        "distribution": [
-            {"disease": disease, "frequency": round(count / trials, 4)}
-            for disease, count in counts.most_common(5)
-        ],
-    }
-
-
-def _print_grid(symptoms, scenarios, cutoffs):
-    print("Síntomas de prueba:", symptoms)
-    for scenario_key in scenarios:
-        title, weights = WEIGHT_SCENARIOS[scenario_key]
-        print(f"\n{'=' * 72}\n{title}\n{'=' * 72}")
-        for cutoff in cutoffs:
-            cutoff = None if cutoff == 0 else cutoff
-            result = predict_ensemble(
-                symptoms, weights=weights, vote_k=5, top_n=3, rank_cutoff=cutoff
-            )
-            fusion = result["rank_fusion"]
-            label = "sin corte" if cutoff is None else f"top-{cutoff}"
-            print(f"\n  [{label}]")
-            for method_key, method_label in (
-                ("rrf", "RRF"),
-                ("borda", "Borda"),
-                ("topk_vote", "Voto top-5"),
-            ):
-                preds = fusion[method_key]["top_predictions"]
-                text = " | ".join(
-                    f"{item['disease']} ({item['score']})" for item in preds
-                )
-                print(f"    {method_label:10s}: {text}")
-
-
 if __name__ == "__main__":
-    import argparse
+    demo = ["fever", "cough", "shortness_of_breath"]
+    print("Síntomas de prueba:", demo)
 
-    parser = argparse.ArgumentParser(description="Experimento de ensemble por ranking")
-    parser.add_argument(
-        "--symptoms",
-        default="fever,cough,shortness_of_breath",
-        help="Síntomas separados por coma",
-    )
-    parser.add_argument(
-        "--cutoff",
-        type=int,
-        default=0,
-        help="Límite top-K por modelo (0 = sin corte)",
-    )
-    parser.add_argument(
-        "--weights",
-        choices=sorted(WEIGHT_SCENARIOS.keys()),
-        default="equal",
-        help="Escenario de ponderaciones",
-    )
-    parser.add_argument(
-        "--grid",
-        action="store_true",
-        help="Muestra rejilla de escenarios y cutoffs (top-3 por método)",
-    )
-    parser.add_argument(
-        "--noise-check",
-        action="store_true",
-        help="Diagnóstico: sustituye el ranking de RF por permutaciones aleatorias",
-    )
-    parser.add_argument(
-        "--trials",
-        type=int,
-        default=100,
-        help="Número de permutaciones para --noise-check",
-    )
-    args = parser.parse_args()
+    equal_result = predict_ensemble(demo, weights=EQUAL_WEIGHTS)
+    _print_result(equal_result, "PESOS IGUALES (1/3 cada modelo)")
 
-    symptoms = [s.strip() for s in args.symptoms.split(",") if s.strip()]
+    heavy_result = predict_ensemble(demo, weights=SVM_HEAVY_WEIGHTS)
+    _print_result(heavy_result, "PESOS HEURÍSTICOS SVM 50% / MLP 30% / RF 20%")
 
-    if args.noise_check:
-        cutoff = None if args.cutoff == 0 else args.cutoff
-        report = rf_permutation_check(
-            symptoms,
-            trials=args.trials,
-            cutoff=cutoff,
-            weights=EQUAL_WEIGHTS,
-        )
-        cutoff_label = "sin corte" if cutoff is None else f"top-{cutoff}"
-        print("Síntomas de prueba:", symptoms)
-        print(f"Diagnóstico RF (RRF, pesos iguales, {cutoff_label}, {args.trials} permutaciones)")
-        print(f"  Top-1 real: {report['real_top']}")
-        print("  Top-1 permutando el ranking de RF:")
-        for item in report["distribution"]:
-            print(f"    - {item['disease']}: {item['frequency']:.0%}")
-    elif args.grid:
-        _print_grid(
-            symptoms,
-            scenarios=["equal", "svm_heavy", "svm_mlp"],
-            cutoffs=[0, 20, 10, 5],
-        )
-    else:
-        title, weights = WEIGHT_SCENARIOS[args.weights]
-        cutoff = None if args.cutoff == 0 else args.cutoff
-        result = predict_ensemble(
-            symptoms, weights=weights, rank_cutoff=cutoff, top_n=5
-        )
-        cutoff_label = "sin corte" if cutoff is None else f"top-{cutoff}"
-        _print_result(result, f"{title} | {cutoff_label}")
+    svm_mlp_result = predict_ensemble(demo, weights=SVM_MLP_WEIGHTS)
+    _print_result(svm_mlp_result, "SOLO SVM + MLP (SVM 50% / MLP 50% / RF 0%)")
